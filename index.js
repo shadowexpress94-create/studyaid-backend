@@ -19,6 +19,40 @@ const upload = multer({
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 
+// If one model is busy, out of quota or unavailable, try the next one.
+const MODELS = [process.env.GEMINI_MODEL, 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'].filter(Boolean);
+
+async function generate(systemInstruction, input) {
+  let last;
+  for (const name of [...new Set(MODELS)]) {
+    try {
+      const model = genAI.getGenerativeModel({ model: name, systemInstruction }, { timeout: 45000 });
+      const result = await model.generateContent(input);
+      return result.response.text();
+    } catch (error) {
+      console.error(`Gemini ${name} failed:`, error.status || '', error.message);
+      last = error;
+    }
+  }
+  throw last;
+}
+
+function explain(error) {
+  if (error.status === 429) return 'The tutor has hit its usage limit. Please try again in a minute.';
+  if (error.status === 400 || error.status === 401 || error.status === 403) return `The AI key or request was rejected (code ${error.status}).`;
+  return `The AI service is not responding (code ${error.status || 'timeout'}). Please try again.`;
+}
+
+// The site sends a list; the upload form sends the same list as text.
+function readList(value) {
+  if (Array.isArray(value)) return value;
+  try {
+    return JSON.parse(value || '[]');
+  } catch {
+    return [];
+  }
+}
+
 app.get('/', (req, res) => {
   res.send('StudyAid backend is running');
 });
@@ -27,12 +61,7 @@ app.get('/', (req, res) => {
 app.post('/api/ask', async (req, res) => {
   try {
     const { question, persona, weakTopics: weakTopicsRaw, subject, mode } = req.body;
-let weakTopics = [];
-try {
-  weakTopics = JSON.parse(weakTopicsRaw || '[]');
-} catch {
-  weakTopics = [];
-}
+    const weakTopics = readList(weakTopicsRaw);
 
     if (!question) {
       return res.status(400).json({ error: 'Question is required' });
@@ -40,18 +69,12 @@ try {
 
     const systemPrompt = buildSystemPrompt(persona, weakTopics, subject);
 
-    const model = genAI.getGenerativeModel({
-      model: 'gemini-3.6-flash',
-      systemInstruction: systemPrompt,
-    });
-
-    const result = await model.generateContent(question);
-    const answer = result.response.text();
+    const answer = await generate(systemPrompt, question);
     res.json({ answer });
 
   } catch (error) {
     console.error('Error calling Gemini:', error);
-    res.status(500).json({ error: 'Something went wrong talking to Gemini' });
+    res.status(500).json({ error: explain(error) });
   }
 });
 
@@ -60,12 +83,7 @@ app.post('/api/upload', upload.single('file'), async (req, res) => {
   try {
     const file = req.file;
     const { question, persona, weakTopics: weakTopicsRaw, subject, mode } = req.body;
-let weakTopics = [];
-try {
-  weakTopics = JSON.parse(weakTopicsRaw || '[]');
-} catch {
-  weakTopics = [];
-}
+    const weakTopics = readList(weakTopicsRaw);
 
     if (!file) {
       return res.status(400).json({ error: 'No file uploaded' });
@@ -105,12 +123,7 @@ try {
     }
 
     const systemPrompt = buildSystemPrompt(persona, weakTopics, subject);
-    const model = genAI.getGenerativeModel({
-      model: 'gemini-3.6-flash',
-      systemInstruction: systemPrompt,
-    });
-
-    let result;
+    let answer;
 
     if (isImage) {
       // Send image directly to Gemini vision
@@ -125,7 +138,7 @@ try {
         ? 'Please summarize the content of this image in detail, extracting any text, diagrams, or key information visible.'
         : `Here is an image the student uploaded. Based on what you see in it, answer this question: ${question}`;
 
-      result = await model.generateContent([prompt, imageData]);
+      answer = await generate(systemPrompt, [prompt, imageData]);
 
     } else {
       // Text-based documents
@@ -141,10 +154,9 @@ try {
         ? `Here is the content of a document the student uploaded${truncated ? ' (truncated due to length)' : ''}:\n\n${docContent}\n\nPlease provide a clear, structured summary of this document. Cover the main topics, key points, and any important details.`
         : `Here is the content of a document the student uploaded${truncated ? ' (truncated due to length)' : ''}:\n\n${docContent}\n\nBased on this document, please answer the following question: ${question}`;
 
-      result = await model.generateContent(prompt);
+      answer = await generate(systemPrompt, prompt);
     }
 
-    const answer = result.response.text();
     res.json({
       answer,
       fileName: file.originalname,
@@ -153,7 +165,7 @@ try {
 
   } catch (error) {
     console.error('Error processing upload:', error);
-    res.status(500).json({ error: 'Something went wrong processing your file' });
+    res.status(500).json({ error: error.status ? explain(error) : 'Something went wrong processing your file' });
   }
 });
 
