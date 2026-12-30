@@ -57,6 +57,20 @@ app.get('/', (req, res) => {
   res.send('StudyAid backend is running');
 });
 
+// Temporary check: open /test in a browser to see whether Gemini answers. Remove once it works.
+app.get('/test', async (req, res) => {
+  const key = process.env.GEMINI_API_KEY || '';
+  res.type('text/plain');
+  if (!key) return res.send('PROBLEM: GEMINI_API_KEY is not set on this server.');
+  try {
+    const answer = await generate('Reply briefly.', 'Say OK');
+    res.send(`WORKING. Gemini replied: ${answer}`);
+  } catch (error) {
+    const reason = String(error.message).split(key).join('[key]');
+    res.send(`PROBLEM (code ${error.status || 'none'}): ${reason}`);
+  }
+});
+
 // Text question endpoint (existing)
 app.post('/api/ask', async (req, res) => {
   try {
